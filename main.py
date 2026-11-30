@@ -1,15 +1,41 @@
-import pandas as pd
-import numpy as np
-import vtk
+from pathlib import Path
 
-print("pandas:", pd.__version__)
-print("numpy:", np.__version__)
-print("VTK:", vtk.vtkVersion.GetVTKVersion())
-
-demo = pd.read_sas(
-    "data/DEMO_L.XPT",
-    format="xport"
+from src.data_processor import DataProcessor
+from src.interface import Interface
+from src.nhanes_loader import (
+    load_nhanes_data,
+    load_cleaned_data,
+    save_cleaned_data,
 )
+from src.point_selection import PointSelection
+from src.vtk_scatterplot import VTKScatterplot
 
-print(demo.head())
-print(demo.columns)
+
+def main():
+    csv_path = Path("data/nhanes_cleaned.csv")
+
+    if csv_path.exists():
+        dataframe = load_cleaned_data(csv_path)
+    else:
+        dataframe = load_nhanes_data("data")
+        save_cleaned_data(dataframe, csv_path)
+
+    processor = DataProcessor(dataframe)
+    plot = VTKScatterplot()
+
+    selection = PointSelection(
+        plot.renderer,
+        plot.interactor,
+        plot.polydata,
+        plot.info_text,
+        plot.highlight_actor,
+    )
+
+    interface = Interface(processor, plot)
+    interface.set_point_selection(selection)
+    interface.update_plot()
+    plot.start()
+
+
+if __name__ == "__main__":
+    main()
