@@ -1,19 +1,36 @@
-from .data_processor import VARIABLES
+from textwrap import fill
+
 import vtk
+from matplotlib import colormaps
+
+PALETTES = {
+    "Rainbow": "rainbow", "Viridis": "viridis", "Plasma": "plasma",
+    "Grayscale": "gray", "Coolwarm": "coolwarm",
+}
 
 
 class VTKScatterplot:
-    def __init__(self):
+    DEFAULT_POINT_COLOR = (0.42, 0.76, 0.96)
+
+    def __init__(self, widget):
+        self.widget = widget
         self.renderer = vtk.vtkRenderer()
         self.renderer.SetBackground(0.08, 0.10, 0.14)
 
-        self.render_window = vtk.vtkRenderWindow()
-        self.render_window.SetWindowName("NHANES Interactive Explorer")
-        self.render_window.SetSize(1100, 750)
+        self.render_window = widget.GetRenderWindow()
         self.render_window.AddRenderer(self.renderer)
 
-        self.interactor = vtk.vtkRenderWindowInteractor()
-        self.interactor.SetRenderWindow(self.render_window)
+        self.interactor = self.render_window.GetInteractor()
+        self.trackball_style = vtk.vtkInteractorStyleTrackballCamera()
+        self.planar_style = vtk.vtkInteractorStyleImage()
+        self.planar_style.SetInteractionModeToImage2D()
+        # Keep the built-in X and Y view shortcuts in the XY plane.
+        self.planar_style.SetXViewRightVector(1, 0, 0)
+        self.planar_style.SetXViewUpVector(0, 1, 0)
+        self.planar_style.SetYViewUpVector(0, 1, 0)
+        self.dimensions = 0
+        self.spatial_view = None
+        self.needs_frame = True
 
         self.polydata = vtk.vtkPolyData()
         self.points = vtk.vtkPoints()
@@ -26,46 +43,42 @@ class VTKScatterplot:
         self.polydata.GetPointData().SetScalars(self.scalars)
 
         self.lookup_table = vtk.vtkLookupTable()
-        self.lookup_table.SetNumberOfTableValues(256)
-        self.lookup_table.SetHueRange(0.667, 0.0)
-        self.lookup_table.SetSaturationRange(1.0, 1.0)
-        self.lookup_table.SetValueRange(1.0, 1.0)
-        self.lookup_table.Build()
 
         self.mapper = vtk.vtkPolyDataMapper()
         self.mapper.SetInputData(self.polydata)
         self.mapper.SetLookupTable(self.lookup_table)
         self.mapper.SetScalarModeToUsePointData()
         self.mapper.SetColorModeToMapScalars()
-        self.mapper.ScalarVisibilityOn()
+        self.mapper.ScalarVisibilityOff()
+        self.mapper.UseLookupTableScalarRangeOn()
 
         self.point_actor = vtk.vtkActor()
         self.point_actor.SetMapper(self.mapper)
-        self.point_actor.GetProperty().SetPointSize(6)
+        self.point_actor.GetProperty().SetColor(*self.DEFAULT_POINT_COLOR)
         self.renderer.AddActor(self.point_actor)
 
         self.axes = vtk.vtkCubeAxesActor()
         self.axes.SetCamera(self.renderer.GetActiveCamera())
-        self.axes.SetFlyModeToClosestTriad()
-        self.axes.SetXTitle("X")
-        self.axes.SetYTitle("Y")
-        self.axes.SetZTitle("Z")
-        self.axes.SetBounds(0, 1, 0, 1, 0, 1)
-        # self.axes.SetLabelFormat("%-#6.1f")
+        self.axes.SetScreenSize(8)
         self.renderer.AddActor(self.axes)
 
         self.scalar_bar = vtk.vtkScalarBarActor()
         self.scalar_bar.SetLookupTable(self.lookup_table)
-        self.scalar_bar.SetTitle("Color value")
         self.scalar_bar.SetNumberOfLabels(5)
+        self.scalar_bar.SetLabelFormat("%.4g")
+        self.scalar_bar.SetWidth(0.12)
+        self.scalar_bar.SetUnconstrainedFontSize(True)
+        for prop in (
+            self.scalar_bar.GetTitleTextProperty(),
+            self.scalar_bar.GetLabelTextProperty(),
+            self.scalar_bar.GetAnnotationTextProperty(),
+        ):
+            prop.SetFontSize(11)
+            prop.BoldOff()
+            prop.ItalicOff()
+            prop.ShadowOff()
         self.renderer.AddViewProp(self.scalar_bar)
-
-        self.info_text = vtk.vtkTextActor()
-        self.info_text.SetInput("Click a point to view participant details")
-        self.info_text.GetTextProperty().SetFontSize(16)
-        self.info_text.GetTextProperty().SetColor(1.0, 1.0, 1.0)
-        self.info_text.SetPosition(15, 15)
-        self.renderer.AddViewProp(self.info_text)
+        self.set_default_view()
 
         self.highlight_polydata = vtk.vtkPolyData()
         self.highlight_mapper = vtk.vtkPolyDataMapper()
@@ -80,60 +93,111 @@ class VTKScatterplot:
         self.highlight_actor.VisibilityOff()
         self.renderer.AddActor(self.highlight_actor)
 
-        self._camera_initialized = False
-
-    def update(self, dataframe, x_name, y_name, z_name, color_name):
-        x_col = VARIABLES[x_name]
-        y_col = VARIABLES[y_name]
-        z_col = VARIABLES[z_name]
-        color_col = VARIABLES[color_name]
-
-        data = dataframe[[x_col, y_col, z_col, color_col]].dropna()
-
+    def update(self, coordinates, color_values, titles, spatial_view, frame_bounds):
         self.points.Reset()
         self.vertices.Reset()
         self.scalars.Reset()
 
-        for row in data.itertuples(index=False, name=None):
-            x, y, z, color_value = row
-            point_id = self.points.InsertNextPoint(float(x), float(y), float(z))
+        for point in coordinates:
+            point_id = self.points.InsertNextPoint(point)
             self.vertices.InsertNextCell(1)
             self.vertices.InsertCellPoint(point_id)
-            self.scalars.InsertNextValue(float(color_value))
+        if color_values is not None:
+            for value in color_values:
+                self.scalars.InsertNextValue(float(value))
+        self.mapper.SetScalarVisibility(color_values is not None)
 
-        self.polydata.SetPoints(self.points)
-        self.polydata.SetVerts(self.vertices)
-        self.polydata.GetPointData().SetScalars(self.scalars)
+        self.points.Modified()
+        self.vertices.Modified()
+        self.scalars.Modified()
+        self.polydata.DeleteCells()
         self.polydata.Modified()
 
-        if len(data):
-            scalar_min = float(data[color_col].min())
-            scalar_max = float(data[color_col].max())
-            if scalar_min == scalar_max:
-                scalar_max = scalar_min + 1.0
-            self.mapper.SetScalarRange(scalar_min, scalar_max)
-            self.lookup_table.SetRange(scalar_min, scalar_max)
-            self.lookup_table.Build()
+        if spatial_view != self.spatial_view:
+            self.spatial_view = spatial_view
+            self.dimensions = len(titles)
+            self.set_default_view()
+            self.needs_frame = True
 
-            bounds = self.polydata.GetBounds()
-            self.axes.SetBounds(bounds)
-            self.axes.SetXTitle(x_name)
-            self.axes.SetYTitle(y_name)
-            self.axes.SetZTitle(z_name)
-            self.scalar_bar.SetTitle(color_name)
+        visible = self.points.GetNumberOfPoints() > 0
+        self.axes.SetVisibility(visible)
+        self.scalar_bar.SetVisibility(visible and color_values is not None)
+        if not visible:
+            return
 
-            if not self._camera_initialized:
-                self.renderer.ResetCamera()
-                self._camera_initialized = True
+        bounds = self.polydata.GetBounds()
+        self.axes.SetBounds(bounds)
+        x_title, y_title, z_title = tuple(titles) + ("",) * (3 - self.dimensions)
+        self.axes.SetXTitle(x_title)
+        self.axes.SetYTitle(y_title)
+        self.axes.SetZTitle(z_title)
+        self.axes.SetYAxisVisibility(self.dimensions >= 2)
+        self.axes.SetZAxisVisibility(self.dimensions == 3)
+        if self.needs_frame:
+            self.frame_camera(frame_bounds)
+            self.needs_frame = False
         else:
-            self.info_text.SetInput("No participants match the current selection.")
+            self.renderer.ResetCameraClippingRange(bounds)
 
-        self.render_window.Render()
+    def update_colors(self, variable, palette, values):
+        categories = variable.get("categories", {})
+        table = self.lookup_table
+        count = len(categories) or 256
+        cmap = colormaps[PALETTES[palette]].resampled(count)
+        table.ResetAnnotations()
+        table.SetIndexedLookup(bool(categories))
+        table.SetNumberOfTableValues(count)
+        for index in range(count):
+            table.SetTableValue(index, *cmap(index))
+
+        if categories:
+            for index, label in enumerate(categories.values()):
+                table.SetAnnotation(vtk.vtkVariant(float(index)), label)
+        else:
+            table.SetRange(float(values.min()), float(values.max()))
+
+        name, unit = variable["name"], variable["unit"]
+        self.scalar_bar.SetTitle(fill(f"{name} ({unit})" if unit else name, width=17))
+        height = min(0.82, 0.12 + 0.035 * len(categories)) if categories else 0.5
+        self.scalar_bar.SetPosition(0.86, 0.08 if categories else 0.25)
+        self.scalar_bar.SetHeight(height)
+        self.scalar_bar.SetDrawTickLabels(not categories)
+        self.scalar_bar.SetDrawAnnotations(bool(categories))
 
     def render(self):
-        self.render_window.Render()
+        self.widget.Render()
 
-    def start(self):
-        self.render_window.Render()
-        self.interactor.Initialize()
-        self.interactor.Start()
+    def reset_camera(self):
+        if not self.polydata.GetNumberOfPoints():
+            return
+        self.set_default_view()
+        self.frame_camera(self.polydata.GetBounds())
+        self.render()
+
+    def set_default_view(self):
+        camera = self.renderer.GetActiveCamera()
+        planar = self.dimensions in (1, 2)
+        camera.SetParallelProjection(planar)
+        self.interactor.SetInteractorStyle(self.planar_style if planar else self.trackball_style)
+        if planar:
+            camera.SetPosition(0, 0, 1)
+            camera.SetViewUp(0, 1, 0)
+            self.axes.SetFlyModeToStaticTriad()
+        else:
+            camera.SetPosition(1.4, -1.8, 1.05)
+            camera.SetViewUp(0, 0, 1)
+            self.axes.SetFlyModeToClosestTriad()
+        camera.SetFocalPoint(0, 0, 0)
+        camera.SetWindowCenter(0.18, 0)
+
+    def frame_camera(self, bounds):
+        self.renderer.ResetCamera(bounds)
+        camera = self.renderer.GetActiveCamera()
+        if camera.GetParallelProjection():
+            width, height = self.renderer.GetSize()
+            aspect = width / height if width and height else 1
+            span = max((bounds[1] - bounds[0]) / aspect, bounds[3] - bounds[2])
+            if span:
+                camera.SetParallelScale(span / 1.44)
+        else:
+            camera.Zoom(0.88)
